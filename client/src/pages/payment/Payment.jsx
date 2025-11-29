@@ -10,7 +10,8 @@ const Payment = () => {
   useEffect(() => {
     const startCheckout = async () => {
       try {
-        const res = await axios.post(`${import.meta.env.REACT_APP_API_BASE || 'http://localhost:3000'}/api/payments/create-checkout`, {
+        const apiBase = import.meta.env.VITE_API_BASE || 'http://localhost:3000';
+        const res = await axios.post(`${apiBase}/api/payments/create-checkout`, {
           sessionId,
           email
         });

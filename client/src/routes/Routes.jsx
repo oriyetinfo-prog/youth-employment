@@ -23,40 +23,33 @@ import CollectCertificate from '../pages/CollectCertificate/CollectCertificate';
 export const router = createBrowserRouter([
   {
     path: "/",
-    Component: Root,
+    element: <Root />,
     errorElement: <ErrorPage />,
     children: [
-      { path: '/', index: true, Component: Home },
-      { path: 'about', Component: AboutOriyet },
-      { path: 'session/:id', Component: SessionDetails },
-      { path: 'certificate', Component: Certificate },
-      { path: 'sessions', Component: SessionsAll },
-      { path: 'archive', Component: Archive },
-      { path: 'collect-certificate', Component: CollectCertificate },
-      { path: 'contact', Component: Contact }
+      { path: '/', index: true, element: <Home /> },
+      { path: 'about', element: <AboutOriyet /> },
+      { path: 'session/:id', element: <SessionDetails /> },
+      { path: 'certificate', element: <Certificate /> },
+      { path: 'sessions', element: <SessionsAll /> },
+      { path: 'archive', element: <Archive /> },
+      { path: 'collect-certificate', element: <CollectCertificate /> },
+      { path: 'contact', element: <Contact /> }
     ]
   },
-  // Payment related routes (client-side landing pages for gateway redirects)
-  { path: '/payment/:sessionId/:email', Component: Payment },
-  { path: '/payment/success', Component: PaymentSuccess },
-  { path: '/payment/failed', Component: PaymentFailed },
+  // Payment related routes
+  { path: '/payment/:sessionId/:email', element: <Payment /> },
+  { path: '/payment/success', element: <PaymentSuccess /> },
+  { path: '/payment/failed', element: <PaymentFailed /> },
+
   {
     path: "/admin",
-    Component: AdminRoot,
+    element: <AdminRoot />,
     errorElement: <ErrorPage />,
     children: [
-      {
-        path:'add-session',
-        element: <AddSession/>
-      },
-      {
-        path:'all-speakers',
-        element: <AllSpeakers/>
-      },
-      {
-        path:'add-speaker',
-        element: <AddSpeaker/>
-      }
+      { path:'add-session', element: <AddSession/> },
+      { path:'all-speakers', element: <AllSpeakers/> },
+      { path:'add-speaker', element: <AddSpeaker/> }
     ]
   }
 ]);
+

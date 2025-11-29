@@ -129,7 +129,7 @@ const RegistrationForm = ({ sessionId }) => {
       setLoading(false);
 
 
-      navigate(`payment/${sessionId}/${formData.email}`)
+      navigate(`/payment/${sessionId}/${formData.email}`)
 
     } catch (err) {
       Swal.fire({

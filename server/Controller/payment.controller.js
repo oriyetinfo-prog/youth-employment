@@ -1,160 +1,186 @@
+// paymentController.js
+import axios from 'axios';
 import { PrismaClient } from '../generated/prisma/index.js';
 import { sendDetailsEmail } from '../utils/sendDetailesEmail.js';
+
 const prisma = new PrismaClient();
 
+// Env vars
 const UDDOKTA_BASE = process.env.UDDOKTA_SANDBOX_URL || 'https://sandbox.uddoktapay.com';
-const UDDOKTA_API_KEY = process.env.UDDOKTA_API_KEY || '982d381360a69d419689740d9f2e26ce36fb7a50';
+const UDDOKTA_API_KEY = process.env.UDDOKTA_API_KEY;
+const CLIENT_BASE_URL = process.env.CLIENT_BASE_URL || 'http://localhost:5173';
 
-// Create checkout session with Uddokta (sandbox)
-export const createCheckout = async (req, res) => {
-    try {
-        const { sessionId, email } = req.body;
-        if (!sessionId || !email) return res.status(400).json({ error: 'sessionId and email are required' });
+// -------------------
+// Helper Functions
+// -------------------
+const formatAmount = (amount) => Number(parseFloat(amount).toFixed(2));
 
-        // find session
-        const session = await prisma.session.findUnique({ where: { id: Number(sessionId) } });
-        if (!session) return res.status(404).json({ error: 'Session not found' });
+const findOrCreateRegistration = async (userId, sessionId) => {
+  let registration = await prisma.registration.findFirst({
+    where: { userId, sessionId: Number(sessionId) },
+  });
 
-        // find user
-        const user = await prisma.user.findUnique({ where: { email } });
-        if (!user) return res.status(404).json({ error: 'User not found' });
+  if (!registration) {
+    registration = await prisma.registration.create({
+      data: { userId, sessionId: Number(sessionId), paymentStatus: 'pending', amount: 0 },
+    });
+  }
 
-        // find registration
-        let registration = await prisma.registration.findFirst({ where: { userId: user.id, sessionId: Number(sessionId) } });
-        if (!registration) {
-            // create a pending registration if somehow missing
-            registration = await prisma.registration.create({ data: { userId: user.id, sessionId: Number(sessionId), paymentStatus: 'pending', amount: 0 } });
-        }
-
-        const amount = session.registrationFee || 0;
-
-        // Build payload for Uddokta checkout — adjust fields to match Uddokta API if necessary
-        const payload = {
-            merchant_order_id: `reg_${registration.id}`,
-            amount: amount,
-            currency: 'BDT',
-            customer: {
-                name: user.name || '',
-                email: user.email
-            },
-            return_url: `${process.env.CLIENT_BASE_URL || 'http://localhost:5173'}/payment/success?registrationId=${registration.id}`,
-            cancel_url: `${process.env.CLIENT_BASE_URL || 'http://localhost:5173'}/payment/failed?registrationId=${registration.id}`
-        };
-
-        // Basic sanity: ensure API key is present
-        if (!UDDOKTA_API_KEY) {
-            console.error('createCheckout: UDDOKTA_API_KEY not set in env');
-            return res.status(500).json({ error: 'Payment provider API key not configured on server' });
-        }
-
-        console.log('createCheckout: sending payload to Uddokta', { url: UDDOKTA_BASE, payload: { ...payload, amount } });
-
-        // Call Uddokta checkout API
-        const response = await fetch("https://sandbox.uddoktapay.com/api/checkout-v2", {
-            method: "POST",
-            headers: {
-                "RT-UDDOKTAPAY-API-KEY": process.env.UDDOKTA_API_KEY,
-                "Content-Type": "application/json",
-                "Accept": "application/json"
-            },
-            body: JSON.stringify({
-                full_name: user.name,
-                email: user.email,
-                amount: String(amount),
-                metadata: { registrationId: registration.id },
-                redirect_url: `${process.env.CLIENT_BASE_URL}/payment/success?registrationId=${registration.id}`,
-                cancel_url: `${process.env.CLIENT_BASE_URL}/payment/failed?registrationId=${registration.id}`
-            })
-        });
-
-
-
-
-        // Log response status
-        console.log('createCheckout: uddokta response status', response.status);
-
-        const raw = await response.text();   // ✅ একবারই পড়া হচ্ছে
-        console.log("Uddokta RAW Response =>", raw);
-
-        let data;
-        try {
-            data = JSON.parse(raw);            // ✅ manually JSON parse
-        } catch (err) {
-            return res.status(500).json({
-                error: "Invalid JSON response from Uddokta",
-                raw
-            });
-        }
-
-        console.log("Uddokta Parsed =>", data);
-
-
-        // NOTE: The exact response shape of Uddokta may differ. Commonly a payment gateway returns a checkout_url or redirect URL.
-        // We assume `data.checkout_url` or `data.redirect_url` or `data.url`.
-        const checkoutUrl = data.payment_url;
-
-        if (!checkoutUrl) {
-            // return full response for debugging
-            console.error('createCheckout: no checkout url in Uddokta response', data);
-            return res.status(500).json({ error: 'No checkout url returned from Uddokta', uddoktaResponse: data });
-        }
-
-        // Optionally update registration amount
-        await prisma.registration.update({ where: { id: registration.id }, data: { amount } });
-
-        res.json({ checkoutUrl });
-    } catch (error) {
-        console.error('createCheckout error:', error);
-        res.status(500).json({ error: error.message });
-    }
+  return registration;
 };
 
-// Verify payment and save transaction details
+const sendConfirmationEmail = async (registration) => {
+  try {
+    const sessionInfo = {
+      name: registration.session.name,
+      tagline: registration.session.tagline || '',
+      category: registration.session.category,
+      startTime: registration.session.startTime,
+      endTime: registration.session.endTime,
+      platform: registration.session.platform,
+      meetingLink: registration.session.meetingLink || '',
+      amount: registration.session.registrationFee,
+      transactionId: registration.transactionId,
+    };
+
+    await sendDetailsEmail(registration.user.email, sessionInfo, registration.user.name || 'Participant');
+    console.log('Confirmation email sent to', registration.user.email);
+  } catch (err) {
+    console.error('Failed to send confirmation email', err);
+  }
+};
+
+// -------------------
+// Create Checkout
+// -------------------
+export const createCheckout = async (req, res) => {
+  try {
+    const { sessionId, email } = req.body;
+    if (!sessionId || !email) return res.status(400).json({ error: 'sessionId and email are required' });
+    if (!UDDOKTA_API_KEY) return res.status(500).json({ error: 'Payment provider API key not configured' });
+
+    // Fetch session & user
+    const session = await prisma.session.findUnique({ where: { id: Number(sessionId) } });
+    if (!session) return res.status(404).json({ error: 'Session not found' });
+
+    const user = await prisma.user.findUnique({ where: { email } });
+    if (!user) return res.status(404).json({ error: 'User not found' });
+
+    const registration = await findOrCreateRegistration(user.id, sessionId);
+    const amount = session.registrationFee || 0;
+
+    const payload = {
+      full_name: user.name || '',
+      email: user.email,
+      amount: String(amount),
+      metadata: { registrationId: registration.id },
+      redirect_url: `${CLIENT_BASE_URL}/payment/success?registrationId=${registration.id}&merchant_order_id=reg_${registration.id}`,
+      cancel_url: `${CLIENT_BASE_URL}/payment/failed?registrationId=${registration.id}&merchant_order_id=reg_${registration.id}`,
+      webhook_url: `${process.env.SERVER_BASE_URL || 'http://localhost:3000'}/api/payments/webhook`, // server public URL
+    };
+
+    const response = await axios.post(`${UDDOKTA_BASE}/api/checkout-v2`, payload, {
+      headers: {
+        'Accept': 'application/json',
+        'Content-Type': 'application/json',
+        'RT-UDDOKTAPAY-API-KEY': UDDOKTA_API_KEY,
+      },
+    });
+
+    const data = response.data;
+    if (!data.payment_url) return res.status(500).json({ error: 'No checkout URL received', uddoktaResponse: data });
+
+    // Update registration amount
+    await prisma.registration.update({ where: { id: registration.id }, data: { amount } });
+    res.json({ checkoutUrl: data.payment_url });
+  } catch (err) {
+    console.error('createCheckout error:', err);
+    res.status(500).json({ error: err.message });
+  }
+};
+
+// -------------------
+// Verify Payment (optional, server-side)
+// -------------------
 export const verifyPayment = async (req, res) => {
-    try {
-        const { registrationId, transactionId } = req.query;
-        if (!registrationId) return res.status(400).json({ error: 'registrationId is required' });
+  try {
+    const { invoice_id, registrationId } = req.body;
 
-        const registration = await prisma.registration.findUnique({ where: { id: Number(registrationId) }, include: { session: true, user: true } });
-        if (!registration) return res.status(404).json({ error: 'Registration not found' });
+    if (!invoice_id) return res.status(400).json({ error: 'invoice_id required for verification' });
 
-        // If transactionId provided, set it. Otherwise, attempt to verify with payment provider.
-        if (transactionId) {
-            await prisma.registration.update({ where: { id: registration.id }, data: { transactionId, paymentStatus: 'paid', amount: registration.session.registrationFee, paidAt: new Date() } });
+    const response = await axios.post(
+      `${UDDOKTA_BASE}/api/verify-payment`,
+      { invoice_id },
+      {
+        headers: {
+          'Accept': 'application/json',
+          'Content-Type': 'application/json',
+          'RT-UDDOKTAPAY-API-KEY': UDDOKTA_API_KEY,
+        },
+      }
+    );
 
-            // Send confirmation email with session details
-            try {
-                const sessionInfo = {
-                    name: registration.session.name,
-                    tagline: registration.session.tagline || '',
-                    category: registration.session.category,
-                    startTime: registration.session.startTime,
-                    endTime: registration.session.endTime,
-                    platform: registration.session.platform,
-                    meetingLink: registration.session.meetingLink || '',
-                    amount: registration.session.registrationFee,
-                    transactionId
-                };
+    const verifyData = response.data;
 
-                await sendDetailsEmail(registration.user.email, sessionInfo, registration.user.name || 'Participant');
-                console.log('verifyPayment: confirmation email sent to', registration.user.email);
-            } catch (emailErr) {
-                console.error('verifyPayment: failed to send confirmation email', emailErr);
-            }
-
-            return res.json({ success: true, message: 'Payment recorded and email sent (if delivery succeeded)' });
-        }
-
-        // TODO: Call Uddokta verify API here using their recommended endpoint and transaction/order id.
-        // Example (pseudo):
-        // const verifyRes = await fetch(`${UDDOKTA_BASE}/verify`, { headers: { 'x-api-key': UDDOKTA_API_KEY }, body: JSON.stringify({ merchant_order_id: `reg_${registration.id}` }) })
-        // const verifyData = await verifyRes.json();
-        // if (verifyData.status === 'paid') { ... }
-
-        // For now, respond with registration details so the client can decide next steps
-        res.json({ success: false, message: 'No transactionId provided, verify step not implemented', registration });
-    } catch (error) {
-        console.error('verifyPayment error:', error);
-        res.status(500).json({ error: error.message });
+    if (!verifyData.status || String(verifyData.status).toLowerCase() !== 'completed') {
+      return res.json({ success: false, message: 'Payment not completed', provider: verifyData });
     }
+
+    const regId = registrationId || verifyData.metadata?.registrationId;
+    if (!regId) return res.status(400).json({ error: 'Cannot determine registration id', provider: verifyData });
+
+    const registration = await prisma.registration.findUnique({
+      where: { id: Number(regId) },
+      include: { session: true, user: true },
+    });
+    if (!registration) return res.status(404).json({ error: 'Registration not found' });
+
+    const transactionId = verifyData.transaction_id || invoice_id;
+    const chargedAmount = verifyData.charged_amount || verifyData.amount || registration.session.registrationFee;
+
+    await prisma.registration.update({
+      where: { id: registration.id },
+      data: { transactionId, paymentStatus: 'paid', amount: formatAmount(chargedAmount), paidAt: new Date() },
+    });
+
+    await sendConfirmationEmail(registration);
+    res.json({ success: true, message: 'Payment verified and recorded', provider: verifyData });
+  } catch (err) {
+    console.error('verifyPayment error:', err);
+    res.status(500).json({ error: err.message });
+  }
+};
+
+// -------------------
+// Webhook Handler
+// -------------------
+export const handleWebhook = async (req, res) => {
+  try {
+    const headerApi = req.headers['rt-uddoktapay-api-key'];
+    if (headerApi !== UDDOKTA_API_KEY) return res.status(401).send('Unauthorized Action');
+
+    const payload = req.body;
+
+    console.log('Webhook Received:', payload);
+
+    const registrationId = payload.metadata?.registrationId;
+    const txnId = payload.transaction_id || payload.txn_id || payload.payment_id;
+    const status = payload.status || payload.event;
+
+    if (!registrationId) return res.status(400).json({ error: 'registrationId missing in webhook payload' });
+    if (!['paid', 'success', 'completed', 'succeeded'].includes(String(status).toLowerCase()))
+      return res.status(200).json({ received: true, message: 'Payment not in paid state' });
+
+    const registration = await prisma.registration.update({
+      where: { id: Number(registrationId) },
+      data: { transactionId: txnId, paymentStatus: 'paid', paidAt: new Date() },
+      include: { user: true, session: true },
+    });
+
+    await sendConfirmationEmail(registration);
+    res.status(200).json({ success: true });
+  } catch (err) {
+    console.error('handleWebhook error:', err);
+    res.status(500).json({ error: err.message });
+  }
 };
